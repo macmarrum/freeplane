@@ -10,12 +10,15 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 import org.apache.fontbox.ttf.CmapLookup;
 import org.apache.fontbox.ttf.OTFParser;
@@ -35,6 +38,9 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 
 final class DynamicSvgFonts {
+    private static volatile List<EmbedFontInfo> detectedFonts;
+    private static final ConcurrentMap<URI, FaceInfo> knownFaces = new ConcurrentHashMap<>();
+
     static final class Embedding {
         final JsonArray fontFaces;
         final List<String> warnings;
@@ -52,11 +58,7 @@ final class DynamicSvgFonts {
             return new Embedding(faces, warnings);
         List<EmbedFontInfo> files;
         try {
-            InternalResourceResolver resolver = ResourceResolverFactory.createDefaultInternalResourceResolver(URI.create("file:/"));
-            FontManager manager = new FontManager(resolver, FontDetectorFactory.createDefault(),
-                    FontCacheManagerFactory.createDisabled());
-            files = new ArrayList<>();
-            manager.autoDetectFonts(true, new FontAdder(manager, resolver, null), false, null, files);
+            files = detectedFonts();
         } catch (Exception failure) {
             for (Font font : textByFont.keySet())
                 warnings.add(description(font) + ": font discovery failed");
@@ -69,7 +71,27 @@ final class DynamicSvgFonts {
             if (reason != null)
                 warnings.add(description(font) + ": " + reason);
         }
+        warnings.forEach(s -> System.out.printf("warning: %s%n", s));
         return new Embedding(faces, warnings);
+    }
+
+    private static List<EmbedFontInfo> detectedFonts() throws Exception {
+        List<EmbedFontInfo> files = detectedFonts;
+        if (files == null)
+            synchronized (DynamicSvgFonts.class) {
+                files = detectedFonts;
+                if (files == null) {
+                    InternalResourceResolver resolver = ResourceResolverFactory
+                            .createDefaultInternalResourceResolver(URI.create("file:/"));
+                    FontManager manager = new FontManager(resolver, FontDetectorFactory.createDefault(),
+                            FontCacheManagerFactory.createDisabled());
+                    List<EmbedFontInfo> detected = new ArrayList<>();
+                    manager.autoDetectFonts(true, new FontAdder(manager, resolver, null), false, null, detected);
+                    files = Collections.unmodifiableList(detected);
+                    detectedFonts = files;
+                }
+            }
+        return files;
     }
 
     private String embedFace(Font font, String text, List<EmbedFontInfo> files, JsonArray faces, Set<String> embedded) {
@@ -78,65 +100,142 @@ final class DynamicSvgFonts {
                 || family.equalsIgnoreCase(Font.SANS_SERIF) || family.equalsIgnoreCase(Font.SERIF)
                 || family.equalsIgnoreCase(Font.MONOSPACED))
             return "logical/composite font has no resolved physical face";
+        List<EmbedFontInfo> ordered = new ArrayList<>(files);
+        ordered.sort(Comparator.comparing((EmbedFontInfo info) -> !isPreferredCandidate(info, font)));
         String reason = "matching physical font file was not found";
         Set<URI> inspected = new HashSet<>();
-        for (EmbedFontInfo info : files) {
-            if (info.getPostScriptName() != null && !font.getPSName().equals(info.getPostScriptName()))
-                continue;
+        for (EmbedFontInfo info : ordered) {
             URI uri = info.getEmbedURI();
-            if (uri == null || !inspected.add(uri))
+            if (uri == null || !inspected.add(uri)) {
                 continue;
-            if (info.getSubFontName() != null || !"file".equalsIgnoreCase(uri.getScheme()) || uri.getFragment() != null) {
+            }
+            FaceInfo face = knownFaces.computeIfAbsent(uri, DynamicSvgFonts::readFaceInfo);
+            if (face.failure != null) {
+                reason = face.failure;
+                continue;
+            }
+            boolean byPostScriptName = font.getPSName().equals(face.postScriptName);
+            boolean byFamilyStyle = !byPostScriptName && family.equalsIgnoreCase(face.family)
+                    && font.isItalic() == face.italic && font.isBold() == (face.weight >= 600);
+            if (font.getPSName().startsWith("Droid") && face.postScriptName.startsWith("Droid")) System.out.printf(":: %s, %s%n", font.getPSName(), face);
+            if (!byPostScriptName && !byFamilyStyle)
+                continue;
+            if (info.getSubFontName() != null) {
                 reason = "font collection or unsupported font location";
                 continue;
             }
-            try {
-                Path path = Paths.get(uri);
-                byte[] bytes = Files.readAllBytes(path);
-                if (bytes.length < 4 || !isStandalone(bytes)) {
-                    reason = "unsupported font format or font collection";
-                    continue;
-                }
-                boolean openType = bytes[0] == 'O';
-                try (RandomAccessReadBuffer input = new RandomAccessReadBuffer(bytes);
-                        TrueTypeFont physical = (openType ? new OTFParser() : new TTFParser()).parse(input)) {
-                    if (physical.getNaming() == null || !font.getPSName().equals(physical.getNaming().getPostScriptName()))
-                        continue;
-                    OS2WindowsMetricsTable metrics = physical.getOS2Windows();
-                    if (metrics == null)
-                        return "physical font has no embedding/style metadata";
-                    if ((metrics.getFsType() & OS2WindowsMetricsTable.FSTYPE_RESTRICTED) != 0)
-                        return "font embedding is restricted";
-                    if ((metrics.getFsType() & OS2WindowsMetricsTable.FSTYPE_BITMAP_ONLY) != 0)
-                        return "font permits bitmap embedding only";
-                    boolean italic = (metrics.getFsSelection() & 1) != 0;
-                    int weight = metrics.getWeightClass();
-                    if (weight < 1 || weight > 1000 || italic != font.isItalic() || (weight >= 600) != font.isBold())
-                        return "requested style does not match the physical face";
-                    CmapLookup cmap = physical.getUnicodeCmapLookup();
-                    if (font.canDisplayUpTo(text) >= 0 || cmap == null
-                            || text.codePoints().anyMatch(cp -> !Character.isISOControl(cp) && cmap.getGlyphId(cp) == 0))
-                        return "text requires unresolved glyph substitution";
-                    String key = family + "/" + italic + "/" + weight;
-                    if (embedded.add(key)) {
-                        JsonObject face = new JsonObject();
-                        face.addProperty("family", font.getFamily());
-                        face.addProperty("style", italic ? "italic" : "normal");
-                        face.addProperty("weight", weight);
-                        face.addProperty("format", openType ? "opentype" : "truetype");
-                        face.addProperty("data", Base64.getEncoder().encodeToString(bytes));
-                        faces.add(face);
-                    }
-                    return null;
-                }
-            } catch (IOException | IllegalArgumentException | SecurityException failure) {
-                reason = "font file is inaccessible or cannot be read";
-            }
+            if ((face.fsType & OS2WindowsMetricsTable.FSTYPE_RESTRICTED) != 0)
+                return "font embedding is restricted";
+            if ((face.fsType & OS2WindowsMetricsTable.FSTYPE_BITMAP_ONLY) != 0)
+                return "font permits bitmap embedding only";
+            if (byPostScriptName && (face.italic != font.isItalic() || (face.weight >= 600) != font.isBold()))
+                return "requested style does not match the physical face";
+            String failure = embedPhysicalFace(font, text, uri, face, family, faces, embedded);
+            if (failure == null)
+                return null;
+            reason = failure;
         }
         return reason;
     }
 
-    private boolean isStandalone(byte[] bytes) {
+    private boolean isPreferredCandidate(EmbedFontInfo info, Font font) {
+        String postScriptName = info.getPostScriptName();
+        return postScriptName != null && postScriptName.equalsIgnoreCase(font.getPSName());
+    }
+
+    private static FaceInfo readFaceInfo(URI uri) {
+        if (!"file".equalsIgnoreCase(uri.getScheme()) || uri.getFragment() != null)
+            return FaceInfo.failure("font collection or unsupported font location");
+        try {
+            Path path = Paths.get(uri);
+            byte[] bytes = Files.readAllBytes(path);
+            if (bytes.length < 4 || !isStandalone(bytes))
+                return FaceInfo.failure("unsupported font format or font collection");
+            boolean openType = bytes[0] == 'O';
+            try (RandomAccessReadBuffer input = new RandomAccessReadBuffer(bytes);
+                 TrueTypeFont physical = (openType ? new OTFParser() : new TTFParser()).parse(input)) {
+                if (physical.getNaming() == null || physical.getOS2Windows() == null)
+                    return FaceInfo.failure("physical font has no embedding/style metadata");
+                OS2WindowsMetricsTable metrics = physical.getOS2Windows();
+                return new FaceInfo(physical.getNaming().getPostScriptName(), physical.getNaming().getFontFamily(),
+                        (metrics.getFsSelection() & 1) != 0, metrics.getWeightClass(), metrics.getFsType(), openType);
+            }
+        } catch (IOException | IllegalArgumentException | SecurityException failure) {
+            return FaceInfo.failure("font file is inaccessible or cannot be read");
+        }
+    }
+
+    private String embedPhysicalFace(Font font, String text, URI uri, FaceInfo face, String family, JsonArray faces,
+                                     Set<String> embedded) {
+        try {
+            byte[] bytes = Files.readAllBytes(Paths.get(uri));
+            if (bytes.length < 4 || !isStandalone(bytes))
+                return "unsupported font format or font collection";
+            try (RandomAccessReadBuffer input = new RandomAccessReadBuffer(bytes);
+                 TrueTypeFont physical = (face.openType ? new OTFParser() : new TTFParser()).parse(input)) {
+                CmapLookup cmap = physical.getUnicodeCmapLookup();
+                if (font.canDisplayUpTo(text) >= 0 || cmap == null
+                        || text.codePoints().anyMatch(cp -> !Character.isISOControl(cp) && cmap.getGlyphId(cp) == 0))
+                    return "text requires unresolved glyph substitution";
+                String key = family + "/" + face.italic + "/" + face.weight;
+                if (embedded.add(key)) {
+                    JsonObject embeddedFace = new JsonObject();
+                    embeddedFace.addProperty("family", font.getFamily());
+                    embeddedFace.addProperty("style", face.italic ? "italic" : "normal");
+                    embeddedFace.addProperty("weight", face.weight);
+                    embeddedFace.addProperty("format", face.openType ? "opentype" : "truetype");
+                    embeddedFace.addProperty("data", Base64.getEncoder().encodeToString(bytes));
+                    faces.add(embeddedFace);
+                }
+                return null;
+            }
+        } catch (IOException | IllegalArgumentException | SecurityException failure) {
+            return "font file is inaccessible or cannot be read";
+        }
+    }
+
+    private static final class FaceInfo {
+        final String postScriptName;
+        final String family;
+        final boolean italic;
+        final int weight;
+        final int fsType;
+        final boolean openType;
+        final String failure;
+
+        FaceInfo(String postScriptName, String family, boolean italic, int weight, int fsType, boolean openType) {
+            this.postScriptName = postScriptName;
+            this.family = family;
+            this.italic = italic;
+            this.weight = weight;
+            this.fsType = fsType;
+            this.openType = openType;
+            this.failure = null;
+        }
+
+        static FaceInfo failure(String reason) {
+            return new FaceInfo(null, null, false, 0, 0, false, reason);
+        }
+
+        private FaceInfo(String postScriptName, String family, boolean italic, int weight, int fsType,
+                         boolean openType, String failure) {
+            this.postScriptName = postScriptName;
+            this.family = family;
+            this.italic = italic;
+            this.weight = weight;
+            this.fsType = fsType;
+            this.openType = openType;
+            this.failure = failure;
+        }
+
+        @Override
+        public String toString() {
+            return String.format("FaceInfo{postScriptName: %s, family: %s, italic: %s, weight: %s, fsType: %s, openType: %s, failure: %s}",
+                    postScriptName, family, italic, weight, fsType, openType, failure);
+        }
+    }
+
+    private static boolean isStandalone(byte[] bytes) {
         return (bytes[0] == 0 && bytes[1] == 1 && bytes[2] == 0 && bytes[3] == 0)
                 || (bytes[0] == 'O' && bytes[1] == 'T' && bytes[2] == 'T' && bytes[3] == 'O');
     }
