@@ -104,38 +104,50 @@ final class DynamicSvgFonts {
         ordered.sort(Comparator.comparing((EmbedFontInfo info) -> !isPreferredCandidate(info, font)));
         String reason = "matching physical font file was not found";
         Set<URI> inspected = new HashSet<>();
+        URI bestUri = null;
+        FaceInfo bestFace = null;
+        int bestScore = Integer.MAX_VALUE;
         for (EmbedFontInfo info : ordered) {
             URI uri = info.getEmbedURI();
-            if (uri == null || !inspected.add(uri)) {
+            if (uri == null || !inspected.add(uri))
                 continue;
-            }
+            if (info.getSubFontName() != null)
+                continue;
             FaceInfo face = knownFaces.computeIfAbsent(uri, DynamicSvgFonts::readFaceInfo);
-            if (face.failure != null) {
-                reason = face.failure;
+            if (face.failure != null)
                 continue;
-            }
             boolean byPostScriptName = font.getPSName().equals(face.postScriptName);
-            boolean byFamilyStyle = !byPostScriptName && family.equalsIgnoreCase(face.family)
-                    && font.isItalic() == face.italic && font.isBold() == (face.weight >= 600);
-            if (font.getPSName().startsWith("Droid") && face.postScriptName.startsWith("Droid")) System.out.printf(":: %s, %s%n", font.getPSName(), face);
-            if (!byPostScriptName && !byFamilyStyle)
+            boolean byFamily = family.equalsIgnoreCase(face.family);
+            if (font.getPSName().startsWith("Droid") && face.postScriptName.startsWith("Droid")) System.out.printf(":: PSName: %s, family: %s, %s%n", font.getPSName(), family, face);
+            if (!byPostScriptName && !byFamily)
                 continue;
-            if (info.getSubFontName() != null) {
-                reason = "font collection or unsupported font location";
+            if ((face.fsType & OS2WindowsMetricsTable.FSTYPE_RESTRICTED) != 0) {
+                reason = "font embedding is restricted";
                 continue;
             }
-            if ((face.fsType & OS2WindowsMetricsTable.FSTYPE_RESTRICTED) != 0)
-                return "font embedding is restricted";
-            if ((face.fsType & OS2WindowsMetricsTable.FSTYPE_BITMAP_ONLY) != 0)
-                return "font permits bitmap embedding only";
-            if (byPostScriptName && (face.italic != font.isItalic() || (face.weight >= 600) != font.isBold()))
-                return "requested style does not match the physical face";
-            String failure = embedPhysicalFace(font, text, uri, face, family, faces, embedded);
-            if (failure == null)
-                return null;
-            reason = failure;
+            if ((face.fsType & OS2WindowsMetricsTable.FSTYPE_BITMAP_ONLY) != 0) {
+                reason = "font permits bitmap embedding only";
+                continue;
+            }
+            int score = byPostScriptName ? -1 : styleScore(font, face);
+            if (score < bestScore) {
+                bestScore = score;
+                bestUri = uri;
+                bestFace = face;
+            }
+            if (byPostScriptName)
+                break;
         }
-        return reason;
+        if (bestFace == null)
+            return reason;
+        return embedPhysicalFace(font, text, bestUri, bestFace, family, faces, embedded);
+    }
+
+    private int styleScore(Font font, FaceInfo face) {
+        int score = Math.abs(face.weight - (font.isBold() ? 700 : 400));
+        if (face.italic != font.isItalic())
+            score += 1000; // a real italic face beats any upright one
+        return score;
     }
 
     private boolean isPreferredCandidate(EmbedFontInfo info, Font font) {
